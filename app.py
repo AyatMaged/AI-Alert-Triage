@@ -1,120 +1,150 @@
 """Interactive analyst dashboard for the AI-Powered Cybersecurity Alert Triage System.
 
-Run:  streamlit run app.py
+Run from the repository root:  streamlit run app.py
+All model access goes through triage_pipeline.py (validation, priority, review flag).
 """
 import json
+from pathlib import Path
 
-import joblib
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+import triage_pipeline as tp
+
 st.set_page_config(page_title="AI Alert Triage", page_icon="🛡️", layout="wide")
 
-# Disposition -> analyst action / priority
-PRIORITY = {
-    "malicious": ("Critical", "Escalate to incident response now"),
-    "suspicious": ("High", "Investigate and gather more evidence"),
-    "unknown": ("Medium", "Insufficient evidence - analyst review required"),
-    "misconfiguration": ("Medium", "Notify owner to fix the configuration"),
-    "expected_admin": ("Low", "Expected admin activity - close with note"),
-    "authorised_testing": ("Low", "Approved security test - close with note"),
-    "benign": ("Low", "No action needed - close"),
-}
-PRIORITY_ORDER = ["Critical", "High", "Medium", "Low"]
 COLORS = {"Critical": "#d62728", "High": "#ff7f0e", "Medium": "#f2c037", "Low": "#2ca02c"}
+ROOT = Path(__file__).resolve().parent
+SAMPLE = (
+    "Ssh audit on LEGAL-ASSET-b15f847f44eda9b5 recorded that an SSH session opened and requested "
+    "elevated command execution. The event references principal-17ee862a652063ef. "
+    "A collection gap removed the surrounding events needed to determine the action's purpose."
+)
 
 
 @st.cache_resource
-def load_model():
-    return joblib.load("models/triage_model.joblib")
+def get_model():
+    return tp.load_model()
 
 
 @st.cache_data
 def load_metrics():
-    with open("models/metrics.json") as f:
+    with open(ROOT / "models" / "metrics.json") as f:
         return json.load(f)
-
-
-def triage(texts):
-    model = load_model()
-    proba = model.predict_proba(texts)
-    classes = model.classes_
-    out = pd.DataFrame({"text": list(texts)})
-    out["prediction"] = [classes[i] for i in proba.argmax(axis=1)]
-    out["confidence"] = proba.max(axis=1).round(3)
-    out["priority"] = out["prediction"].map(lambda c: PRIORITY[c][0])
-    out["recommended_action"] = out["prediction"].map(lambda c: PRIORITY[c][1])
-    out["_rank"] = out["priority"].map(PRIORITY_ORDER.index)
-    out = out.sort_values(["_rank", "confidence"], ascending=[True, False]).drop(columns="_rank")
-    return out.reset_index(drop=True), proba, classes
 
 
 def read_upload(file):
     name = file.name.lower()
-    if name.endswith(".csv"):
-        df = pd.read_csv(file)
-    else:  # .jsonl / .txt with JSON lines
-        df = pd.read_json(file, lines=True)
+    try:
+        df = pd.read_csv(file) if name.endswith(".csv") else pd.read_json(file, lines=True)
+    except Exception as e:  # malformed file
+        st.error(f"Could not read the file: {e}")
+        st.stop()
     if "text" not in df.columns:
         st.error("The file must contain a 'text' column.")
         st.stop()
     return df
 
 
+def batch_frame(texts):
+    results = tp.predict_many(texts)
+    rows = []
+    for t, r in zip(texts, results):
+        if "error" in r:
+            rows.append({"text": t, "prediction": "invalid", "priority": "Invalid", "confidence": None,
+                         "needs_review": True, "recommended_action": r["error"]})
+        else:
+            rows.append({"text": t, "prediction": r["label"], "priority": r["priority"],
+                         "confidence": round(r["confidence"], 3), "needs_review": r["needs_review"],
+                         "recommended_action": r["recommended_action"]})
+    df = pd.DataFrame(rows)
+    rank = {p: i for i, p in enumerate(tp.PRIORITY_ORDER + ["Invalid"])}
+    df = df.assign(_r=df["priority"].map(rank)).sort_values(["_r", "confidence"], ascending=[True, False])
+    return df.drop(columns="_r").reset_index(drop=True)
+
+
+# model load (once) + surface version warnings instead of hiding them
+try:
+    get_model()
+except Exception as e:
+    st.error(f"Model could not be loaded: {e}\n\nRun the app from the repository root so `text_prep.py` "
+             "is importable, and make sure the scikit-learn version matches requirements.txt.")
+    st.stop()
+
 st.title("🛡️ AI-Powered Cybersecurity Alert Triage")
 st.caption("NLP + Machine Learning classify each alert and rank it by priority for the analyst.")
+if tp.load_warnings:
+    st.warning("Model loaded with warnings (check the scikit-learn version in requirements.txt): "
+               + tp.load_warnings[0])
 
 tab1, tab2, tab3 = st.tabs(["🔍 Single alert", "📂 Batch triage", "📊 Model performance"])
 
 # ---------------- Single alert ----------------
 with tab1:
-    sample = (
-        "Ssh audit on LEGAL-ASSET-b15f847f44eda9b5 recorded that an SSH session opened and requested "
-        "elevated command execution. The event references principal-17ee862a652063ef. "
-        "A collection gap removed the surrounding events needed to determine the action's purpose."
-    )
-    text = st.text_area("Paste the alert description and evidence", value=sample, height=180)
+    text = st.text_area("Paste the alert description and evidence", value=SAMPLE, height=180)
     if st.button("Classify alert", type="primary"):
-        res, proba, classes = triage([text])
-        row = res.iloc[0]
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Classification", row["prediction"])
-        c2.metric("Priority", row["priority"])
-        c3.metric("Confidence", f"{row['confidence']:.0%}")
-        st.info(f"Recommended action: {row['recommended_action']}")
-        probs = pd.DataFrame({"class": classes, "probability": proba[0]}).sort_values("probability")
-        st.plotly_chart(
-            px.bar(probs, x="probability", y="class", orientation="h", title="Class probabilities"),
-            use_container_width=True,
-        )
+        try:
+            r = tp.predict(text)
+        except tp.InvalidAlertError as e:
+            st.warning(f"⚠️ {e}")
+        else:
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Classification", r["label"])
+            c2.metric("Priority", r["priority"])
+            c3.metric("Confidence", f"{r['confidence']:.0%}")
+
+            if r["needs_review"]:
+                st.error("🔎 Needs analyst review: low confidence or inconclusive class. "
+                         "Do not treat this result as final.")
+            else:
+                st.success("✅ Confidence is above the review threshold.")
+            st.info(f"Recommended action: {r['recommended_action']}")
+            if r["short_alert"]:
+                st.caption("ℹ️ Short alert (5 sentences or fewer): the model uses the whole text instead of "
+                           "the evidence sentences only, so treat the result with extra care.")
+
+            (a, pa), (b, pb) = r["top2"]
+            st.write(f"**Top two classes:** {a} ({pa:.0%}) and {b} ({pb:.0%})")
+            probs = pd.DataFrame({"class": list(r["probabilities"]), "probability": list(r["probabilities"].values())})
+            st.plotly_chart(
+                px.bar(probs.sort_values("probability"), x="probability", y="class", orientation="h",
+                       title="Class probabilities"),
+                width="stretch",
+            )
+            st.caption(f"Confidence is the model's largest class probability and is not guaranteed to be "
+                       f"calibrated. Review threshold: {tp.REVIEW_THRESHOLD:.0%}.")
 
 # ---------------- Batch ----------------
 with tab2:
     file = st.file_uploader("Upload alerts (.csv or .jsonl with a 'text' column)", type=["csv", "jsonl", "txt"])
     if file is not None:
         df = read_upload(file)
-        res, _, _ = triage(df["text"].astype(str).tolist())
-        k1, k2, k3, k4 = st.columns(4)
+        if df.empty:
+            st.warning("The file has no rows.")
+            st.stop()
+        res = batch_frame(df["text"].astype(str).where(df["text"].notna(), "").tolist())
+        k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Total alerts", len(res))
         k2.metric("Critical", int((res.priority == "Critical").sum()))
         k3.metric("High", int((res.priority == "High").sum()))
-        k4.metric("Low / auto-closable", int((res.priority == "Low").sum()))
+        k4.metric("Needs review", int(res.needs_review.sum()))
+        k5.metric("Invalid rows", int((res.priority == "Invalid").sum()))
 
         left, right = st.columns(2)
-        pc = res["priority"].value_counts().reindex(PRIORITY_ORDER).fillna(0).reset_index()
+        order = tp.PRIORITY_ORDER
+        pc = res[res.priority.isin(order)]["priority"].value_counts().reindex(order).fillna(0).reset_index()
         pc.columns = ["priority", "count"]
-        left.plotly_chart(
-            px.bar(pc, x="priority", y="count", color="priority", color_discrete_map=COLORS, title="Alerts by priority"),
-            use_container_width=True,
-        )
-        right.plotly_chart(
-            px.pie(res, names="prediction", title="Alerts by classification"), use_container_width=True
-        )
+        left.plotly_chart(px.bar(pc, x="priority", y="count", color="priority", color_discrete_map=COLORS,
+                                 title="Alerts by priority"), width="stretch")
+        right.plotly_chart(px.pie(res[res.priority.isin(order)], names="prediction",
+                                  title="Alerts by classification"), width="stretch")
 
-        flt = st.multiselect("Filter by priority", PRIORITY_ORDER, default=["Critical", "High"])
+        flt = st.multiselect("Filter by priority", order + ["Invalid"], default=["Critical", "High"])
+        only_review = st.checkbox("Only alerts that need review")
         view = res[res.priority.isin(flt)] if flt else res
-        st.dataframe(view, use_container_width=True, height=400)
+        view = view[view.needs_review] if only_review else view
+        st.dataframe(view, width="stretch", height=400)
         st.download_button("Download results (CSV)", res.to_csv(index=False), "triage_results.csv", "text/csv")
     else:
         st.info("Upload a file to triage many alerts at once. Critical and High alerts are shown first.")
@@ -127,9 +157,30 @@ with tab3:
     b.metric("Macro F1", f"{m['f1_macro']:.3f}")
     c.metric("Train / test size", f"{m['n_train']} / {m['n_test']}")
     st.caption(f"Data source: {m['data_source']}")
+    if m["accuracy"] >= 0.999:
+        st.warning(
+            "⚠️ Near-perfect scores. The alerts in this dataset look template-generated, so the test set "
+            "partly measures memorisation of repeated text. Do not read this as expected accuracy on real "
+            "SOC data (see the leakage audit in evaluation_and_error_analysis_report.md)."
+        )
     cm = pd.DataFrame(m["confusion_matrix"], index=m["labels"], columns=m["labels"])
-    st.plotly_chart(
-        px.imshow(cm, text_auto=True, color_continuous_scale="Blues", labels=dict(x="Predicted", y="Actual"),
-                  title="Confusion matrix"),
-        use_container_width=True,
-    )
+    st.plotly_chart(px.imshow(cm, text_auto=True, color_continuous_scale="Blues",
+                              labels=dict(x="Predicted", y="Actual"), title="Confusion matrix"),
+                    width="stretch")
+
+    rep = pd.DataFrame(m["report"]).T.drop(index=["accuracy"], errors="ignore")
+    rep = rep.loc[[i for i in rep.index if i in m["labels"]], ["precision", "recall", "f1-score", "support"]]
+    st.subheader("Per-class results")
+    st.dataframe(rep.round(3), width="stretch")
+
+    # optional Part 4 outputs: shown only if the evaluation scripts were run
+    extras = [("Model comparison", ROOT / "models" / "advanced" / "comparison_table.csv"),
+              ("Review threshold vs. workload", ROOT / "models" / "advanced" / "review_threshold.csv")]
+    for title, path in extras:
+        if path.exists():
+            st.subheader(title)
+            st.dataframe(pd.read_csv(path), width="stretch")
+    out_dir = ROOT / "evaluation_outputs"
+    if out_dir.exists():
+        for img in sorted(out_dir.glob("reliability_*.png")):
+            st.image(str(img), caption=img.stem)
