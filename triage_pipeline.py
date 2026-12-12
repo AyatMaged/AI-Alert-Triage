@@ -13,6 +13,8 @@ from pathlib import Path
 
 import joblib
 
+import guidance
+
 ROOT = Path(__file__).resolve().parent
 MODEL_PATH = ROOT / "models" / "triage_model.joblib"
 
@@ -69,11 +71,13 @@ def validate(text):
     return text
 
 
-def _to_result(classes, proba_row, short):
+def _to_result(classes, proba_row, short, text=""):
     order = proba_row.argsort()[::-1]
     label = str(classes[order[0]])
     conf = float(proba_row[order[0]])
     priority, action = PRIORITY.get(label, ("Medium", "Analyst review required"))
+    needs_review = conf < REVIEW_THRESHOLD or label == "unknown"
+    second = str(classes[order[1]]) if len(order) > 1 else None
     return {
         "label": label,
         "confidence": conf,
@@ -81,8 +85,10 @@ def _to_result(classes, proba_row, short):
         "recommended_action": action,
         "top2": [(str(classes[i]), float(proba_row[i])) for i in order[:2]],
         "probabilities": {str(classes[i]): float(proba_row[i]) for i in order},
-        "needs_review": conf < REVIEW_THRESHOLD or label == "unknown",
+        "needs_review": needs_review,
         "short_alert": short,
+        # step-by-step response playbook (see guidance.py)
+        "guidance": guidance.get_guidance(label, text, needs_review=needs_review, second_label=second),
     }
 
 
@@ -96,7 +102,7 @@ def predict(text):
     model = load_model()
     proba = model.predict_proba([text])[0]
     # alerts with <= 5 sentences take the fallback path in text_prep.py (weaker evidence)
-    return _to_result(model.classes_, proba, short=count_sentences(text) <= 5)
+    return _to_result(model.classes_, proba, short=count_sentences(text) <= 5, text=text)
 
 
 def predict_many(texts):
@@ -115,5 +121,5 @@ def predict_many(texts):
     if valid_txt:
         proba = model.predict_proba(valid_txt)
         for i, t, row in zip(valid_idx, valid_txt, proba):
-            out[i] = _to_result(model.classes_, row, short=count_sentences(t) <= 5)
+            out[i] = _to_result(model.classes_, row, short=count_sentences(t) <= 5, text=t)
     return out

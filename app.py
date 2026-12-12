@@ -10,10 +10,12 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+import guidance as gd
 import triage_pipeline as tp
 
 st.set_page_config(page_title="AI Alert Triage", page_icon="🛡️", layout="wide")
 
+ICONS = {"Critical": "🔴", "High": "🟠", "Medium": "🟡", "Low": "🟢"}
 COLORS = {"Critical": "#d62728", "High": "#ff7f0e", "Medium": "#f2c037", "Low": "#2ca02c"}
 ROOT = Path(__file__).resolve().parent
 SAMPLE = (
@@ -53,15 +55,38 @@ def batch_frame(texts):
     for t, r in zip(texts, results):
         if "error" in r:
             rows.append({"text": t, "prediction": "invalid", "priority": "Invalid", "confidence": None,
-                         "needs_review": True, "recommended_action": r["error"]})
+                         "needs_review": True, "recommended_action": r["error"], "first_step": ""})
         else:
             rows.append({"text": t, "prediction": r["label"], "priority": r["priority"],
                          "confidence": round(r["confidence"], 3), "needs_review": r["needs_review"],
-                         "recommended_action": r["recommended_action"]})
+                         "recommended_action": r["recommended_action"],
+                         "first_step": r["guidance"]["immediate"][0]})
     df = pd.DataFrame(rows)
     rank = {p: i for i, p in enumerate(tp.PRIORITY_ORDER + ["Invalid"])}
     df = df.assign(_r=df["priority"].map(rank)).sort_values(["_r", "confidence"], ascending=[True, False])
     return df.drop(columns="_r").reset_index(drop=True)
+
+
+def show_guidance(g, key="g", show_event=True):
+    """Render the response playbook for one alert."""
+    st.subheader(f"{ICONS.get(g['priority'], '')} What to do: {g['title']}")
+    st.write(f"**Respond:** {g['respond_within']}  \n**Goal:** {g['goal']}")
+    if g["verify_first"]:
+        st.warning("**Verify first**\n\n" + "\n".join(f"- {x}" for x in g["verify_first"]))
+    st.markdown("**1. Do now**\n" + "\n".join(f"- {x}" for x in g["immediate"]))
+    st.markdown("**2. Investigate**\n" + "\n".join(f"- {x}" for x in g["investigate"]))
+    if show_event:
+        st.markdown(f"**3. Checks specific to this alert type: {g['event_type']}**\n"
+                    + "\n".join(f"- {x}" for x in g["event_checks"]))
+        st.markdown("**4. If it turns out to be a real attack**\n" + "\n".join(f"- {x}" for x in g["if_confirmed_attack"]))
+    st.markdown("**5. Resolve**\n" + "\n".join(f"- {x}" for x in g["resolve"]))
+    c1, c2 = st.columns(2)
+    c1.error("**Do NOT**\n\n" + "\n".join(f"- {x}" for x in g["do_not"]))
+    c2.success("**Close the alert when**\n\n" + "\n".join(f"- {x}" for x in g["close_when"]))
+    st.info(f"**Escalate to:** {g['escalate_to']}")
+    with st.expander("✉️ Ready message for the person who raised the alert"):
+        st.code(g["reply"], language=None)
+    st.download_button("Download guidance (.txt)", gd.guidance_to_text(g), "alert_guidance.txt", "text/plain", key=f"dl_{key}")
 
 
 # model load (once) + surface version warnings instead of hiding them
@@ -78,7 +103,7 @@ if tp.load_warnings:
     st.warning("Model loaded with warnings (check the scikit-learn version in requirements.txt): "
                + tp.load_warnings[0])
 
-tab1, tab2, tab3 = st.tabs(["🔍 Single alert", "📂 Batch triage", "📊 Model performance"])
+tab1, tab2, tab3, tab4 = st.tabs(["🔍 Single alert", "📂 Batch triage", "📊 Model performance", "📖 Playbooks"])
 
 # ---------------- Single alert ----------------
 with tab1:
@@ -100,6 +125,7 @@ with tab1:
             else:
                 st.success("✅ Confidence is above the review threshold.")
             st.info(f"Recommended action: {r['recommended_action']}")
+            show_guidance(r["guidance"], key="single")
             if r["short_alert"]:
                 st.caption("ℹ️ Short alert (5 sentences or fewer): the model uses the whole text instead of "
                            "the evidence sentences only, so treat the result with extra care.")
@@ -145,6 +171,13 @@ with tab2:
         view = res[res.priority.isin(flt)] if flt else res
         view = view[view.needs_review] if only_review else view
         st.dataframe(view, width="stretch", height=400)
+        if len(view):
+            idx = st.selectbox("Open guidance for an alert", list(view.index),
+                               format_func=lambda i: f"#{i}  {view.loc[i, 'priority']} - {view.loc[i, 'prediction']}")
+            row = view.loc[idx]
+            if row["prediction"] != "invalid":
+                p2 = tp.predict(row["text"])
+                show_guidance(p2["guidance"], key="batch")
         st.download_button("Download results (CSV)", res.to_csv(index=False), "triage_results.csv", "text/csv")
     else:
         st.info("Upload a file to triage many alerts at once. Critical and High alerts are shown first.")
@@ -184,3 +217,11 @@ with tab3:
     if out_dir.exists():
         for img in sorted(out_dir.glob("reliability_*.png")):
             st.image(str(img), caption=img.stem)
+
+# ---------------- Playbooks ----------------
+with tab4:
+    st.caption("The response guidance for every class. Edit the advice in guidance.py.")
+    for label, pb in gd.PLAYBOOKS.items():
+        with st.expander(f"{ICONS[pb['priority']]} {pb['priority']} - {label}: {pb['title']}"):
+            g = gd.get_guidance(label)
+            show_guidance(g, key=f"pb_{label}", show_event=False)
