@@ -4,6 +4,7 @@ Run from the repository root:  streamlit run app.py
 All model access goes through triage_pipeline.py (validation, priority, review flag).
 """
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -67,7 +68,36 @@ def batch_frame(texts):
     return df.drop(columns="_r").reset_index(drop=True)
 
 
-def show_guidance(g, key="g", show_event=True):
+def reporter_message(g, name=""):
+    """Subject and body of the message for the person who raised the alert."""
+    body = g["reply"]
+    if name.strip():
+        body = body.replace("Hello colleague", f"Hello {name.strip()}", 1)
+    return f"[{g['priority']}] Security team update about your report", body
+
+
+def reporter_section(g, key):
+    """Editable message for the reporter. 'Send' records it in the Outbox (demo mode, nothing leaves the app)."""
+    st.markdown("#### ✉️ Message to the person who raised the alert")
+    n1, n2 = st.columns(2)
+    name = n1.text_input("Reporter name (optional)", key=f"rn_{key}")
+    contact = n2.text_input("Reporter e-mail or username (optional)", key=f"rc_{key}")
+    subject, body = reporter_message(g, name)
+    # widget keys include the reporter name so the text refreshes when the name changes
+    subject = st.text_input("Subject", value=subject, key=f"rs_{key}_{name}")
+    body = st.text_area("Message (edit before sending if needed)", value=body, height=170, key=f"rb_{key}_{name}")
+    approved = True
+    if g["verify_first"]:
+        approved = st.checkbox("The model was not sure. I verified the alert and approve sending this message.",
+                               key=f"ra_{key}")
+    if st.button("Send message to the reporter", disabled=not approved, key=f"rsend_{key}"):
+        st.session_state.setdefault("outbox", []).append({
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "to": contact.strip() or "(not provided)",
+            "priority": g["priority"], "classification": g["label"], "subject": subject, "message": body})
+        st.success("Message added to the Outbox tab (demo mode: nothing leaves the app).")
+
+
+def show_guidance(g, key="g", show_event=True, can_send=False):
     """Render the response playbook for one alert."""
     st.subheader(f"{ICONS.get(g['priority'], '')} What to do: {g['title']}")
     st.write(f"**Respond:** {g['respond_within']}  \n**Goal:** {g['goal']}")
@@ -84,8 +114,11 @@ def show_guidance(g, key="g", show_event=True):
     c1.error("**Do NOT**\n\n" + "\n".join(f"- {x}" for x in g["do_not"]))
     c2.success("**Close the alert when**\n\n" + "\n".join(f"- {x}" for x in g["close_when"]))
     st.info(f"**Escalate to:** {g['escalate_to']}")
-    with st.expander("✉️ Ready message for the person who raised the alert"):
-        st.code(g["reply"], language=None)
+    if can_send:
+        reporter_section(g, key)
+    else:
+        with st.expander("✉️ Ready message for the person who raised the alert"):
+            st.code(g["reply"], language=None)
     st.download_button("Download guidance (.txt)", gd.guidance_to_text(g), "alert_guidance.txt", "text/plain", key=f"dl_{key}")
 
 
@@ -103,43 +136,47 @@ if tp.load_warnings:
     st.warning("Model loaded with warnings (check the scikit-learn version in requirements.txt): "
                + tp.load_warnings[0])
 
-tab1, tab2, tab3, tab4 = st.tabs(["🔍 Single alert", "📂 Batch triage", "📊 Model performance", "📖 Playbooks"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["🔍 Single alert", "📂 Batch triage", "📊 Model performance", "📖 Playbooks", "📤 Outbox"])
 
 # ---------------- Single alert ----------------
 with tab1:
     text = st.text_area("Paste the alert description and evidence", value=SAMPLE, height=180)
     if st.button("Classify alert", type="primary"):
         try:
-            r = tp.predict(text)
+            st.session_state["single"] = {"text": text, "r": tp.predict(text)}
         except tp.InvalidAlertError as e:
+            st.session_state.pop("single", None)
             st.warning(f"⚠️ {e}")
+
+    # the result lives in session_state so the Send / Download buttons do not clear it
+    if "single" in st.session_state:
+        r = st.session_state["single"]["r"]
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Classification", r["label"])
+        c2.metric("Priority", r["priority"])
+        c3.metric("Confidence", f"{r['confidence']:.0%}")
+
+        if r["needs_review"]:
+            st.error("🔎 Needs analyst review: low confidence or inconclusive class. "
+                     "Do not treat this result as final.")
         else:
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Classification", r["label"])
-            c2.metric("Priority", r["priority"])
-            c3.metric("Confidence", f"{r['confidence']:.0%}")
+            st.success("✅ Confidence is above the review threshold.")
+        st.info(f"Recommended action: {r['recommended_action']}")
+        show_guidance(r["guidance"], key=f"single_{r['label']}_{abs(hash(st.session_state['single']['text'])) % 10**8}", can_send=True)
+        if r["short_alert"]:
+            st.caption("ℹ️ Short alert (5 sentences or fewer): the model uses the whole text instead of "
+                       "the evidence sentences only, so treat the result with extra care.")
 
-            if r["needs_review"]:
-                st.error("🔎 Needs analyst review: low confidence or inconclusive class. "
-                         "Do not treat this result as final.")
-            else:
-                st.success("✅ Confidence is above the review threshold.")
-            st.info(f"Recommended action: {r['recommended_action']}")
-            show_guidance(r["guidance"], key="single")
-            if r["short_alert"]:
-                st.caption("ℹ️ Short alert (5 sentences or fewer): the model uses the whole text instead of "
-                           "the evidence sentences only, so treat the result with extra care.")
-
-            (a, pa), (b, pb) = r["top2"]
-            st.write(f"**Top two classes:** {a} ({pa:.0%}) and {b} ({pb:.0%})")
-            probs = pd.DataFrame({"class": list(r["probabilities"]), "probability": list(r["probabilities"].values())})
-            st.plotly_chart(
-                px.bar(probs.sort_values("probability"), x="probability", y="class", orientation="h",
-                       title="Class probabilities"),
-                width="stretch",
-            )
-            st.caption(f"Confidence is the model's largest class probability and is not guaranteed to be "
-                       f"calibrated. Review threshold: {tp.REVIEW_THRESHOLD:.0%}.")
+        (a, pa), (b, pb) = r["top2"]
+        st.write(f"**Top two classes:** {a} ({pa:.0%}) and {b} ({pb:.0%})")
+        probs = pd.DataFrame({"class": list(r["probabilities"]), "probability": list(r["probabilities"].values())})
+        st.plotly_chart(
+            px.bar(probs.sort_values("probability"), x="probability", y="class", orientation="h",
+                   title="Class probabilities"),
+            width="stretch",
+        )
+        st.caption(f"Confidence is the model's largest class probability and is not guaranteed to be "
+                   f"calibrated. Review threshold: {tp.REVIEW_THRESHOLD:.0%}.")
 
 # ---------------- Batch ----------------
 with tab2:
@@ -177,7 +214,7 @@ with tab2:
             row = view.loc[idx]
             if row["prediction"] != "invalid":
                 p2 = tp.predict(row["text"])
-                show_guidance(p2["guidance"], key="batch")
+                show_guidance(p2["guidance"], key=f"batch_{idx}", can_send=True)
         st.download_button("Download results (CSV)", res.to_csv(index=False), "triage_results.csv", "text/csv")
     else:
         st.info("Upload a file to triage many alerts at once. Critical and High alerts are shown first.")
@@ -225,3 +262,15 @@ with tab4:
         with st.expander(f"{ICONS[pb['priority']]} {pb['priority']} - {label}: {pb['title']}"):
             g = gd.get_guidance(label)
             show_guidance(g, key=f"pb_{label}", show_event=False)
+
+# ---------------- Outbox ----------------
+with tab5:
+    st.caption("Messages sent to people who raised alerts. Demo mode: messages are recorded here and are not "
+               "e-mailed. The same data (to, subject, message) can later be passed to SMTP or a chat webhook.")
+    outbox = st.session_state.get("outbox", [])
+    if outbox:
+        ob = pd.DataFrame(outbox)
+        st.dataframe(ob, width="stretch")
+        st.download_button("Download outbox (CSV)", ob.to_csv(index=False), "outbox.csv", "text/csv")
+    else:
+        st.info("No messages yet. Classify an alert and press 'Send message to the reporter'.")
