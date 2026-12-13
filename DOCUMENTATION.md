@@ -119,3 +119,19 @@ Relations: one alert has many predictions and many reviews; analyst reviews give
 
 ## 7. Results and Limitations
 Metrics are saved to `models/metrics.json` and shown in the dashboard. The dataset is synthetic and its evidence sentences state the outcome explicitly, so very high scores are expected. They do **not** prove the same accuracy on real SOC alerts. Future work: real logs, transformer models (e.g. DistilBERT), analyst feedback loop, explainability of the decision.
+
+
+
+## 8. Response Guidance, Reporter Message and Outbox
+
+**Problem:** classifying an alert is not enough. The person who raised it needs to know what to do right away, and the analyst needs a documented record of what was communicated.
+
+**Response guidance (`guidance.py`).** Each of the 7 classes has a playbook with: immediate actions, what to investigate, what **not** to do, when the alert can be closed, who to escalate to, and a reply template for the reporter. `get_guidance(label, text, needs_review, confidence, second_label)` returns the plan for one alert. When the model is unsure (confidence below 0.70, or class `unknown`), the plan tells the analyst to verify first, and the class `unknown` never suggests closing the alert.
+
+**Message to the reporter (`app.py`).** The analyst enters the reporter's name and contact; the subject and text are pre-filled from the class template and can be edited. The analyst always decides: when verification is required, the message cannot be sent until the analyst ticks that they verified the alert (human in the loop).
+
+**Outbox.** Pressing Send stores the message (time, reporter, priority, class, subject, text) in the session Outbox tab, which can be downloaded as CSV. This is a demo: no e-mail or chat message leaves the application. The same record can later feed e-mail or Slack.
+
+**Testing.** `test_guidance.py` checks a playbook for every class, the verify-first rule and the reply templates; together with `test_pipeline.py` there are 42 passing tests.
+
+**Live application:** https://aialerttriage.streamlit.app
